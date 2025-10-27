@@ -24,7 +24,7 @@ export interface Request {
     address?: string;
   };
   status: 'pending' | 'accepted' | 'completed' | 'cancelled';
-  urgency: 'low' | 'normal' | 'high';
+  urgency: 'low' | 'medium' | 'high' | 'emergency';
   photoURL?: string;
   createdAt: any;
   updatedAt: any;
@@ -63,12 +63,20 @@ export const subscribeAllPendingRequests = (
  * Accept a request by setting status and assignedTo
  */
 export const acceptRequest = async (requestId: string, workerId: string) => {
-  if (!requestId || !workerId) throw new Error('requestId and workerId are required');
-  const ref = doc(db, 'requests', requestId);
-  await updateDoc(ref, {
+  const requestRef = doc(db, 'requests', requestId);
+  await updateDoc(requestRef, {
     status: 'accepted',
     assignedTo: workerId,
-    updatedAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+};
+
+export const declineRequest = async (requestId: string, workerId: string) => {
+  const requestRef = doc(db, 'requests', requestId);
+  await updateDoc(requestRef, {
+    status: 'declined',
+    declinedBy: workerId,
+    updatedAt: serverTimestamp()
   });
 };
 

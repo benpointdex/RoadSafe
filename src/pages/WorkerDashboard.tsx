@@ -9,7 +9,8 @@ import { format } from "date-fns";
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { MapContainer, TileLayer, Marker, Popup, useMap, useMapEvents } from 'react-leaflet';
-import { subscribeAllPendingRequests, acceptRequest, Request as FirestoreRequest } from "@/services/requests";
+import { doc, updateDoc, serverTimestamp, collection, query, where, onSnapshot, Timestamp } from "firebase/firestore";
+import { subscribeAllPendingRequests, acceptRequest, Request as FirestoreRequest, declineRequest } from "@/services/requests";
 import { sendNotification } from "@/services/notifications";
 import { subscribeMessages, RequestMessage } from "@/services/messages";
 import { saveCompletedJob, getWorkerCompletedJobs } from "@/services/completedJobs";
@@ -17,6 +18,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { toast } from "@/hooks/use-toast";
 import NotificationBell from "@/components/NotificationBell";
 import { Chat } from "@/components/Chat";
+import { db } from "@/firebase";
 
 // Fix for default marker icons in Leaflet with Webpack
 const defaultIcon = new L.Icon({
@@ -50,32 +52,48 @@ import {
   History
 } from "lucide-react";
 
-interface ServiceRequest {
-  id: string;
-  requestUserId?: string;
-  customerName: string;
-  vehicleType: string;
-  serviceType: string;
-  location: string;
-  coordinates: [number, number];
-  distance: string;
-  urgency: 'emergency' | 'high' | 'normal' | 'low';
-  estimatedPay: string;
-  description: string;
-  createdAt: Date;
-}
+// Helper type to convert Firestore Timestamp to Date if needed
+type TimestampOrDate = Timestamp | Date;
 
-interface AcceptedJob {
+interface BaseRequest {
   id: string;
+  requestUserId: string;
   customerName: string;
   customerPhone: string;
   vehicleType: string;
   serviceType: string;
-  location: string;
+  description?: string;
+  location: {
+    lat: number;
+    lng: number;
+    address?: string;
+  };
   coordinates: [number, number];
-  status: 'accepted' | 'en_route' | 'arrived' | 'started' | 'completed';
+  distance: string;
+  urgency: 'low' | 'medium' | 'high' | 'emergency';
   estimatedPay: string;
-  acceptedAt: Date;
+  status: 'pending' | 'accepted' | 'completed' | 'cancelled' | 'declined';
+  createdAt: TimestampOrDate;
+  updatedAt: TimestampOrDate;
+  assignedTo?: string;
+  declinedBy?: string;
+}
+
+type ServiceRequest = BaseRequest;
+
+interface AcceptedJob extends Omit<BaseRequest, 'assignedTo' | 'status'> {
+  status: 'accepted' | 'en_route' | 'arrived' | 'started' | 'completed' | 'declined';
+  acceptedAt: TimestampOrDate;
+  completedAt?: TimestampOrDate;
+  mechanicId: string;
+  estimatedPay: string;
+  coordinates: [number, number];
+}
+
+interface PendingRequest extends Omit<BaseRequest, 'status'> {
+  status: 'accepted' | 'en_route' | 'arrived' | 'started';
+  acceptedAt: TimestampOrDate;
+  mechanicId: string;
 }
 
 interface CompletedJob {
@@ -91,22 +109,54 @@ interface CompletedJob {
   completedAt: Date;
   workerId: string;
   requestId: string;
-  status: 'completed';
 }
 
-const WorkerDashboard = () => {
-  const { currentUser } = useAuth();
+interface WorkerDashboardProps {
+  // Add any props that are passed to the component here
+}
+
+const WorkerDashboard: React.FC<WorkerDashboardProps> = () => {
+  const { currentUser, userData, loading } = useAuth();
   const navigate = useNavigate();
-  const [activeTab, setActiveTab] = useState('available');
+  
+  console.log('WorkerDashboard rendered', { currentUser, userData, loading });
+  
+  // Show loading state
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center">
+        <div className="text-center">
+          <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-primary mx-auto mb-4"></div>
+          <p className="text-gray-600">Loading dashboard...</p>
+        </div>
+      </div>
+    );
+  }
+  
+  // Check if user is authenticated
+  if (!currentUser) {
+    return (
+      <div className="min-h-screen flex items-center justify-center">
+        <div className="text-center">
+          <p className="text-gray-600 mb-4">Please log in to access the worker dashboard</p>
+          <Button onClick={() => navigate('/login')}>Go to Login</Button>
+        </div>
+      </div>
+    );
+  }
+  
+  const [activeTab, setActiveTab] = useState<'available' | 'history' | 'accepted' | 'completed' | 'pending'>('available');
   const [availableRequests, setAvailableRequests] = useState<ServiceRequest[]>([]);
+  const [pendingRequests, setPendingRequests] = useState<PendingRequest[]>([]);
   const [acceptedJob, setAcceptedJob] = useState<AcceptedJob | null>(null);
   const [completedJobs, setCompletedJobs] = useState<CompletedJob[]>([]);
   const [workerStatus, setWorkerStatus] = useState<'available' | 'busy' | 'offline'>('available');
   const [userLocation, setUserLocation] = useState<[number, number] | null>(null);
-  const [mapCenter, setMapCenter] = useState<[number, number]>([27.7172, 85.3240]); // Default to Kathmandu
+  const [mapCenter, setMapCenter] = useState<[number, number]>([27.7172, 85.3240]);
   const [locationError, setLocationError] = useState<string | null>(null);
   const mapRef = useRef<L.Map>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [isAccepting, setIsAccepting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isChatExpanded, setIsChatExpanded] = useState(false);
   const [mapOpen, setMapOpen] = useState(false);
@@ -116,6 +166,313 @@ const WorkerDashboard = () => {
   const [selectedRequest, setSelectedRequest] = useState<ServiceRequest | null>(null);
   const [messages, setMessages] = useState<RequestMessage[]>([]);
   const [sortBy, setSortBy] = useState<'recent' | 'nearest' | 'urgency'>('recent');
+
+  // Helper function to convert Timestamp to Date if needed
+  const toDate = (date: TimestampOrDate | undefined | null): Date => {
+    if (!date) return new Date(); // Return current date if undefined/null
+    return date instanceof Date ? date : date.toDate();
+  };
+
+  // Fetch pending requests for the current worker
+  useEffect(() => {
+    if (!currentUser?.uid) return;
+
+    const q = query(
+      collection(db, 'requests'),
+      where('assignedTo', '==', currentUser.uid),
+      where('status', 'in', ['accepted', 'en_route', 'arrived', 'started'])
+    );
+
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const requests = snapshot.docs.map(doc => {
+        const data = doc.data();
+        return {
+          id: doc.id,
+          ...data,
+          // Ensure coordinates exist
+          coordinates: data.coordinates || [data.location?.lat || 0, data.location?.lng || 0],
+          // Ensure customer name exists
+          customerName: data.customerName || `User ${data.userId?.substring(0, 6) || 'Unknown'}`,
+          // Ensure other required fields
+          customerPhone: data.customerPhone || 'Not provided',
+          estimatedPay: data.estimatedPay || '$60 - $120',
+          distance: data.distance || '0.0 miles',
+        } as PendingRequest;
+      });
+      
+      console.log('Loaded pending requests:', requests);
+      setPendingRequests(requests);
+      
+      // If we have an active job, update it
+      if (acceptedJob) {
+        const updatedJob = requests.find(r => r.id === acceptedJob.id);
+        if (updatedJob) {
+          console.log('Updating accepted job from Firestore:', updatedJob);
+          setAcceptedJob(updatedJob as AcceptedJob);
+        }
+      } else if (requests.length > 0) {
+        // If no accepted job but we have pending requests, set the first one as accepted
+        console.log('No accepted job, setting first pending request:', requests[0]);
+        const firstJob = requests[0] as AcceptedJob;
+        setAcceptedJob(firstJob);
+        setWorkerStatus('busy');
+      }
+    });
+
+    return () => unsubscribe();
+  }, [currentUser?.uid]);
+
+  // Load worker's completed jobs
+  useEffect(() => {
+    if (!currentUser?.uid) return;
+
+    const loadCompletedJobs = async () => {
+      try {
+        const jobs = await getWorkerCompletedJobs(currentUser.uid);
+        setCompletedJobs(jobs);
+      } catch (error) {
+        console.error('Error loading completed jobs:', error);
+        toast({
+          title: 'Error',
+          description: 'Failed to load completed jobs',
+          variant: 'destructive',
+        });
+      }
+    };
+
+    loadCompletedJobs();
+  }, [currentUser?.uid]);
+
+  // Handle accepting a request
+  const handleAcceptRequest = async (requestId: string) => {
+    const request = availableRequests.find(r => r.id === requestId);
+    if (!request || !currentUser?.uid) {
+      console.error('Cannot accept request: missing request or user', { request, currentUser });
+      return;
+    }
+    
+    console.log('Accepting request:', requestId, request);
+    
+    try {
+      setIsAccepting(true);
+      
+      // Accept the request in Firestore
+      await acceptRequest(requestId, currentUser.uid);
+      console.log('Request accepted in Firestore');
+      
+      // Notify user
+      if (request.requestUserId) {
+        try {
+          await sendNotification(request.requestUserId, {
+            title: 'Request Accepted',
+            body: `Your ${request.serviceType} request was accepted by a mechanic.`,
+            type: 'request_update',
+            data: { requestId },
+          });
+          console.log('Notification sent');
+        } catch (notifError) {
+          console.error('Failed to send notification:', notifError);
+          // Don't fail the whole operation if notification fails
+        }
+      }
+      
+      // Ensure coordinates are valid
+      const coordinates: [number, number] = request.coordinates || [
+        request.location?.lat || mapCenter[0],
+        request.location?.lng || mapCenter[1]
+      ];
+      
+      const newJob: AcceptedJob = {
+        ...request,
+        coordinates, // Explicitly set coordinates
+        customerPhone: request.customerPhone || '+1 (555) 123-4567',
+        status: 'accepted',
+        mechanicId: currentUser.uid,
+        acceptedAt: new Date(),
+        updatedAt: new Date(),
+      };
+      
+      console.log('Setting accepted job:', newJob);
+      console.log('Job coordinates:', coordinates);
+      setAcceptedJob(newJob);
+      setWorkerStatus('busy');
+      setIsAccepting(false);
+      
+      // Scroll to top to show the accepted job card
+      setTimeout(() => {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }, 100);
+      
+      toast({
+        title: 'Request Accepted! 🎉',
+        description: `You've accepted the ${request.serviceType} request. Check the "Current Job" card above to start your journey.`,
+        duration: 5000,
+      });
+    } catch (e) {
+      console.error('Failed to accept request:', e);
+      setIsAccepting(false);
+      toast({
+        title: 'Error',
+        description: 'Failed to accept the request. Please try again.',
+        variant: 'destructive',
+      });
+    }
+  };
+
+  // Handle declining a request
+  const handleDeclineRequest = async (requestId: string) => {
+    if (!currentUser?.uid) return;
+    
+    try {
+      setIsLoading(true);
+      await declineRequest(requestId, currentUser.uid);
+      setAvailableRequests(prev => prev.filter(r => r.id !== requestId));
+      
+      if (acceptedJob?.id === requestId) {
+        setAcceptedJob(null);
+        setWorkerStatus('available');
+      }
+      
+      toast({
+        title: 'Request Declined',
+        description: 'You have declined the service request',
+      });
+    } catch (error) {
+      console.error('Error declining request:', error);
+      toast({
+        title: 'Error',
+        description: 'Failed to decline the request. Please try again.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // Handle updating job status
+  const handleUpdateJobStatus = async (status: AcceptedJob['status']) => {
+    if (!acceptedJob || !currentUser?.uid) {
+      console.error('Cannot update status: missing job or user', { acceptedJob, currentUser });
+      return;
+    }
+
+    console.log('Updating job status to:', status, 'for job:', acceptedJob.id);
+
+    try {
+      // Update the request status in Firestore
+      const requestRef = doc(db, 'requests', acceptedJob.id);
+      
+      const updateData: any = {
+        status: status,
+        updatedAt: serverTimestamp(),
+        assignedTo: currentUser.uid, // Ensure assignedTo is always set
+      };
+      
+      if (status === 'accepted') {
+        updateData.mechanicId = currentUser.uid;
+      }
+      
+      if (status === 'completed') {
+        updateData.completedAt = serverTimestamp();
+      }
+      
+      console.log('Updating Firestore with:', updateData);
+      await updateDoc(requestRef, updateData);
+      console.log('Firestore updated successfully');
+
+      // Update local state for responsiveness
+      setAcceptedJob({ ...acceptedJob, status });
+      
+      // Find the request to get the user ID for notification
+      const req = availableRequests.find(r => r.id === acceptedJob.id);
+      const requestUserId = req?.requestUserId;
+      
+      // Notify user about status change
+      if (requestUserId) {
+        try {
+          await sendNotification(requestUserId, {
+            title: 'Job Update',
+            body: `Mechanic status changed to ${getStatusText(status)}.`,
+            type: 'request_update',
+            data: { 
+              requestId: acceptedJob.id, 
+              status,
+              mechanicId: currentUser.uid,
+              timestamp: new Date().toISOString()
+            },
+          });
+          console.log('Status update notification sent');
+        } catch (notifError) {
+          console.error('Failed to send status notification:', notifError);
+          // Don't fail the whole operation if notification fails
+        }
+      }
+
+      // Handle completion specific logic
+      if (status === 'completed') {
+        const completedJobData: Omit<CompletedJob, 'id'> = {
+          customerName: acceptedJob.customerName,
+          customerPhone: acceptedJob.customerPhone || 'Not provided',
+          vehicleType: acceptedJob.vehicleType || 'Unknown',
+          serviceType: acceptedJob.serviceType || 'Service',
+          location: typeof acceptedJob.location === 'string' ? acceptedJob.location : acceptedJob.location?.address || 'Location not specified',
+          coordinates: acceptedJob.coordinates || [0, 0],
+          estimatedPay: acceptedJob.estimatedPay || '$0.00',
+          acceptedAt: toDate(acceptedJob.acceptedAt),
+          completedAt: new Date(),
+          workerId: currentUser.uid,
+          requestId: acceptedJob.id,
+        };
+
+        // Save to completed jobs
+        await saveCompletedJob(completedJobData);
+        const completed: CompletedJob = { id: acceptedJob.id, ...completedJobData };
+        setCompletedJobs(prev => [completed, ...prev]);
+        
+        // Show success message
+        toast({
+          title: 'Job Completed',
+          description: 'The job has been marked as completed.',
+        });
+        
+        // Reset UI after a short delay
+        setTimeout(() => {
+          setAcceptedJob(null);
+          setWorkerStatus('available');
+          setActiveTab('available');
+        }, 1000);
+      }
+      
+    } catch (error) {
+      console.error('Error updating job status:', error);
+      
+      // Revert local state on error
+      if (acceptedJob) {
+        setAcceptedJob({ ...acceptedJob });
+      }
+      
+      // Show detailed error to user
+      const errorMessage = error instanceof Error ? error.message : 'Failed to update job status. Please try again.';
+      toast({
+        title: 'Error Updating Status',
+        description: errorMessage,
+        variant: 'destructive',
+      });
+    }
+  };
+
+  // Helper function to get status text
+  const getStatusText = (status: string) => {
+    switch (status) {
+      case 'accepted': return 'Accepted';
+      case 'en_route': return 'En Route';
+      case 'arrived': return 'Arrived at Location';
+      case 'started': return 'Service Started';
+      case 'completed': return 'Completed';
+      case 'declined': return 'Declined';
+      default: return status;
+    }
+  };
 
   // Load user's location and completed jobs on mount
   useEffect(() => {
@@ -160,7 +517,7 @@ const WorkerDashboard = () => {
   // Subscribe to available (pending) requests in real-time
   useEffect(() => {
     const unsubscribe = subscribeAllPendingRequests((all: FirestoreRequest[]) => {
-      const mapped: ServiceRequest[] = all.map((r) => {
+      const mapped = all.map((r) => {
         const created = (r as any).createdAt?.toDate ? (r as any).createdAt.toDate() : ((r as any).createdAt || new Date());
         const lat = r.location?.lat ?? 0;
         const lng = r.location?.lng ?? 0;
@@ -170,15 +527,22 @@ const WorkerDashboard = () => {
           customerName: r.userId ? `User ${r.userId.slice(0, 6)}` : 'Customer',
           vehicleType: r.vehicleType || 'Vehicle',
           serviceType: r.serviceType,
-          location: r.location?.address || `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
-          coordinates: [lat, lng],
+          location: {
+            lat,
+            lng,
+            address: r.location?.address || `${lat.toFixed(5)}, ${lng.toFixed(5)}`
+          },
+          coordinates: [lat, lng] as [number, number],
           distance: '—',
-          urgency: (r.urgency as ServiceRequest['urgency']) || 'normal',
+          urgency: (r.urgency as ServiceRequest['urgency']) || 'low',
           estimatedPay: '$60 - $120',
           description: r.description || '',
           createdAt: created as Date,
+          customerPhone: '',
+          status: 'pending' as const,
+          updatedAt: new Date(),
         };
-      });
+      }) as ServiceRequest[];
       // Apply sorting
       const sorted = sortRequests(mapped, sortBy, userLocation);
       setAvailableRequests(sorted);
@@ -226,176 +590,12 @@ const WorkerDashboard = () => {
 
   // distances are recalculated elsewhere once data and location load
 
-  const handleAcceptRequest = async (requestId: string) => {
-    const request = availableRequests.find(r => r.id === requestId);
-    if (!request) return;
-    try {
-      if (currentUser?.uid) {
-        await acceptRequest(requestId, currentUser.uid);
-        // notify user
-        if (request.requestUserId) {
-          await sendNotification(request.requestUserId, {
-            title: 'Request Accepted',
-            body: `Your ${request.serviceType} request was accepted by a mechanic.`,
-            type: 'request_update',
-            data: { requestId },
-          });
-        }
-      }
-      const newJob: AcceptedJob = {
-        id: request.id,
-        customerName: request.customerName,
-        customerPhone: '+1 (555) 123-4567',
-        vehicleType: request.vehicleType,
-        serviceType: request.serviceType,
-        location: request.location,
-        coordinates: request.coordinates,
-        status: 'accepted',
-        estimatedPay: request.estimatedPay,
-        acceptedAt: new Date()
-      };
-      setAcceptedJob(newJob);
-      setWorkerStatus('busy');
-      setActiveTab('accepted');
-    } catch (e) {
-      console.error('Failed to accept request:', e);
-    }
-  };
-
   const openLocationModal = (request: ServiceRequest) => {
     setMapCoords(request.coordinates);
-    setMapAddress(request.location);
+    setMapAddress(typeof request.location === 'string' ? request.location : request.location?.address || 'Location');
     setMapOpen(true);
   };
 
-  const handleDeclineRequest = (requestId: string) => {
-    setAvailableRequests(prev => prev.filter(r => r.id !== requestId));
-  };
-
-  const updateJobStatus = async (status: AcceptedJob['status']) => {
-    if (!acceptedJob || !currentUser?.uid) return;
-
-    // Update local state first for responsiveness
-    setAcceptedJob({ ...acceptedJob, status });
-    
-    // Try to find the request in available requests or use accepted job data
-    const req = availableRequests.find(r => r.id === acceptedJob.id);
-    
-    // Notify user about status change if we have the request user ID
-    const requestUserId = req?.requestUserId;
-    if (requestUserId) {
-      sendNotification(requestUserId, {
-        title: 'Job Update',
-        body: `Mechanic status changed to ${getStatusText(status)}.`,
-        type: 'request_update',
-        data: { requestId: acceptedJob.id, status },
-      }).catch(console.error);
-    }
-
-    if (status === 'completed') {
-      try {
-        const completed: CompletedJob = {
-          id: acceptedJob.id,
-          customerName: acceptedJob.customerName,
-          customerPhone: acceptedJob.customerPhone || 'Not provided',
-          vehicleType: acceptedJob.vehicleType || 'Unknown',
-          serviceType: acceptedJob.serviceType || 'Service',
-          location: acceptedJob.location || 'Location not specified',
-          coordinates: acceptedJob.coordinates || [0, 0],
-          estimatedPay: acceptedJob.estimatedPay || '$0.00',
-          acceptedAt: acceptedJob.acceptedAt || new Date(),
-          completedAt: new Date(),
-          workerId: currentUser.uid,
-          requestId: acceptedJob.id,
-          status: 'completed'
-        };
-
-        // Save to Firestore
-        await saveCompletedJob(completed);
-        
-        // Update local state
-        setCompletedJobs(prev => [completed, ...prev]);
-        
-        // Show success message
-        toast({
-          title: 'Job Completed',
-          description: 'The job has been marked as completed.',
-        });
-        
-        // Reset UI after a short delay
-        setTimeout(() => {
-          setAcceptedJob(null);
-          setWorkerStatus('available');
-          setActiveTab('available');
-        }, 1000);
-        
-      } catch (error) {
-        console.error('Error completing job:', error);
-        // Revert local state on error
-        setAcceptedJob({ ...acceptedJob, status: 'started' });
-        
-        // Show error to user
-        toast({
-          title: 'Error',
-          description: 'Failed to complete the job. Please try again.',
-          variant: 'destructive',
-        });
-      }
-    }
-  };
-
-  const sortRequests = (
-    list: ServiceRequest[],
-    sort: 'recent' | 'nearest' | 'urgency',
-    loc: [number, number] | null
-  ) => {
-    const copy = [...list];
-    if (sort === 'recent') {
-      copy.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-    } else if (sort === 'nearest' && loc) {
-      copy.sort((a, b) => (
-        calculateDistance(loc[0], loc[1], a.coordinates[0], a.coordinates[1]) -
-        calculateDistance(loc[0], loc[1], b.coordinates[0], b.coordinates[1])
-      ));
-    } else if (sort === 'urgency') {
-      const rank: Record<ServiceRequest['urgency'], number> = { emergency: 0, high: 1, normal: 2, low: 3 };
-      copy.sort((a, b) => rank[a.urgency] - rank[b.urgency]);
-    }
-    return copy;
-  };
-
-  const openDetails = (req: ServiceRequest) => {
-    setSelectedRequest(req);
-    setDetailsOpen(true);
-  };
-
-  const getUrgencyColor = (urgency: 'emergency' | 'high' | 'normal' | 'low') => {
-    switch (urgency) {
-      case 'emergency': 
-        return 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200';
-      case 'high': 
-        return 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200';
-      case 'normal': 
-        return 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200';
-      case 'low': 
-        return 'bg-gray-100 text-gray-800 dark:bg-gray-800 dark:text-gray-200';
-      default: 
-        return 'bg-gray-100 text-gray-800 dark:bg-gray-800 dark:text-gray-200';
-    }
-  };
-
-  const getStatusText = (status: string) => {
-    switch (status) {
-      case 'accepted': return 'Job Accepted';
-      case 'en_route': return 'On The Way';
-      case 'arrived': return 'Arrived at Location';
-      case 'started': return 'Service in Progress';
-      case 'completed': return 'Job Completed';
-      default: return status;
-    }
-  };
-
-  // Open Google Maps directions from mechanic (userLocation) to customer's request/job location
   const openDirections = () => {
     if (!acceptedJob) return;
     const dest = `${acceptedJob.coordinates[0]},${acceptedJob.coordinates[1]}`;
@@ -435,6 +635,46 @@ const WorkerDashboard = () => {
       setMapCenter(userLocation);
     }
   }, [acceptedJob, userLocation]);
+
+  const sortRequests = (
+    list: ServiceRequest[],
+    sort: 'recent' | 'nearest' | 'urgency',
+    loc: [number, number] | null
+  ) => {
+    const copy = [...list];
+    if (sort === 'recent') {
+      copy.sort((a, b) => toDate(b.createdAt).getTime() - toDate(a.createdAt).getTime());
+    } else if (sort === 'nearest' && loc) {
+      copy.sort((a, b) => (
+        calculateDistance(loc[0], loc[1], a.coordinates[0], a.coordinates[1]) -
+        calculateDistance(loc[0], loc[1], b.coordinates[0], b.coordinates[1])
+      ));
+    } else if (sort === 'urgency') {
+      const rank: Record<ServiceRequest['urgency'], number> = { emergency: 0, high: 1, medium: 2, low: 3 };
+      copy.sort((a, b) => rank[a.urgency] - rank[b.urgency]);
+    }
+    return copy;
+  };
+
+  const openDetails = (req: ServiceRequest) => {
+    setSelectedRequest(req);
+    setDetailsOpen(true);
+  };
+
+  const getUrgencyColor = (urgency: 'emergency' | 'high' | 'medium' | 'low') => {
+    switch (urgency) {
+      case 'emergency': 
+        return 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200';
+      case 'high': 
+        return 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200';
+      case 'medium': 
+        return 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200';
+      case 'low': 
+        return 'bg-gray-100 text-gray-800 dark:bg-gray-800 dark:text-gray-200';
+      default: 
+        return 'bg-gray-100 text-gray-800 dark:bg-gray-800 dark:text-gray-200';
+    }
+  };
 
   return (
     <div className="min-h-screen bg-gray-50">
@@ -479,10 +719,13 @@ const WorkerDashboard = () => {
       <main className="p-4 flex items-center flex-col space-y-4">
         {/* Active Job */}
         {acceptedJob && (
-          <Card className="border-accent w-[800px] shadow-sm">
-            <CardHeader className="pb-3">
+          <Card className="border-2 border-accent bg-accent/5 w-[800px] shadow-lg">
+            <CardHeader className="pb-3 bg-accent/10">
               <div className="flex items-center justify-between">
-                <CardTitle className="text-lg">Current Job</CardTitle>
+                <CardTitle className="text-lg flex items-center gap-2">
+                  <CheckCircle className="h-5 w-5 text-accent" />
+                  Current Job - {getStatusText(acceptedJob.status)}
+                </CardTitle>
               </div>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -511,7 +754,7 @@ const WorkerDashboard = () => {
               
               <div className="flex items-center gap-2 text-sm text-muted-foreground mb-3">
                 <MapPin className="h-4 w-4" />
-                <span>{acceptedJob.location}</span>
+                <span>{typeof acceptedJob.location === 'string' ? acceptedJob.location : acceptedJob.location?.address || 'Location'}</span>
               </div>
 
               <div className="flex gap-2">
@@ -528,22 +771,22 @@ const WorkerDashboard = () => {
               {/* Status Update Buttons */}
               <div className="grid grid-cols-2 gap-2">
                 {acceptedJob.status === 'accepted' && (
-                  <Button onClick={() => updateJobStatus('en_route')} className="col-span-2">
+                  <Button onClick={() => handleUpdateJobStatus('en_route')} className="col-span-2">
                     Start Journey
                   </Button>
                 )}
                 {acceptedJob.status === 'en_route' && (
-                  <Button onClick={() => updateJobStatus('arrived')} className="col-span-2">
+                  <Button onClick={() => handleUpdateJobStatus('arrived')} className="col-span-2">
                     I've Arrived
                   </Button>
                 )}
                 {acceptedJob.status === 'arrived' && (
-                  <Button onClick={() => updateJobStatus('started')} className="col-span-2">
+                  <Button onClick={() => handleUpdateJobStatus('started')} className="col-span-2">
                     Start Service
                   </Button>
                 )}
                 {acceptedJob.status === 'started' && (
-                  <Button onClick={() => updateJobStatus('completed')} className="col-span-2 bg-success hover:bg-success/90">
+                  <Button onClick={() => handleUpdateJobStatus('completed')} className="col-span-2 bg-success hover:bg-success/90">
                     Complete Job
                   </Button>
                 )}
@@ -578,7 +821,7 @@ const WorkerDashboard = () => {
         )}
 
         {/* Available Requests / Work History toggle */}
-        {workerStatus === 'available' && !acceptedJob && (
+        {!acceptedJob && (
           <div className="space-y-3 w-[800px]">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -631,7 +874,7 @@ const WorkerDashboard = () => {
                     
                     <div className="flex items-center gap-2 text-sm text-muted-foreground mb-3">
                       <MapPin className="h-4 w-4" />
-                      <span>{request.location} • {request.distance} away</span>
+                      <span>{typeof request.location === 'string' ? request.location : request.location?.address || 'Location'} • {request.distance} away</span>
                     </div>
 
                     {request.description && (
@@ -641,7 +884,7 @@ const WorkerDashboard = () => {
                     <div className="flex items-center justify-between text-xs text-muted-foreground mb-3">
                       <div className="flex items-center gap-1">
                         <Clock className="h-3 w-3" />
-                        {Math.floor((Date.now() - request.createdAt.getTime()) / 60000)} min ago
+                        {Math.floor((Date.now() - toDate(request.createdAt).getTime()) / 60000)} min ago
                       </div>
                     </div>
 
@@ -665,9 +908,19 @@ const WorkerDashboard = () => {
                       <Button 
                         onClick={(e) => { e.stopPropagation(); handleAcceptRequest(request.id); }}
                         className="flex-1 bg-success hover:bg-success/90"
+                        disabled={isAccepting}
                       >
-                        <CheckCircle className="h-4 w-4 mr-2" />
-                        Accept Job
+                        {isAccepting ? (
+                          <>
+                            <div className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent mr-2"></div>
+                            Accepting...
+                          </>
+                        ) : (
+                          <>
+                            <CheckCircle className="h-4 w-4 mr-2" />
+                            Accept Job
+                          </>
+                        )}
                       </Button>
                     </div>
                   </CardContent>
@@ -750,13 +1003,13 @@ const WorkerDashboard = () => {
                             </div>
                             <div className="text-right">
                               <div className="text-sm text-muted-foreground">
-                                {format(job.completedAt, 'MMM d, yyyy')}
+                                {format(toDate(job.completedAt), 'MMM d, yyyy')}
                               </div>
                               <div className="text-sm font-medium mt-1">
                                 {job.estimatedPay}
                               </div>
                               <div className="text-xs text-muted-foreground mt-1">
-                                {format(job.completedAt, 'h:mm a')}
+                                {format(toDate(job.completedAt), 'h:mm a')}
                               </div>
                             </div>
                           </div>
@@ -815,15 +1068,15 @@ const WorkerDashboard = () => {
               )}
               
               {/* Request or Job Marker */}
-              {acceptedJob ? (
+              {acceptedJob && acceptedJob.coordinates ? (
                 <Marker position={acceptedJob.coordinates} icon={defaultIcon}>
                   <Popup>
                     <div className="font-medium">{acceptedJob.serviceType}</div>
                     <div className="text-sm">{acceptedJob.customerName}</div>
-                    <div className="text-xs text-gray-500">{acceptedJob.location}</div>
+                    <div className="text-xs text-gray-500">{typeof acceptedJob.location === 'string' ? acceptedJob.location : acceptedJob.location?.address || 'Location'}</div>
                   </Popup>
                 </Marker>
-              ) : (
+              ) : !acceptedJob ? (
                 availableRequests.map((request) => (
                   <Marker key={request.id} position={request.coordinates} icon={defaultIcon}>
                     <Popup>
@@ -831,7 +1084,7 @@ const WorkerDashboard = () => {
                       <div className="text-sm">{request.customerName}</div>
                       <div className="text-xs text-gray-500">{request.distance} away</div>
                       <Button 
-                        size="xs" 
+                        size="sm" 
                         className="mt-2 w-full"
                         onClick={() => handleAcceptRequest(request.id)}
                       >
@@ -840,7 +1093,7 @@ const WorkerDashboard = () => {
                     </Popup>
                   </Marker>
                 ))
-              )}
+              ) : null}
             </MapContainer>
             
             {locationError && (
@@ -909,7 +1162,7 @@ const WorkerDashboard = () => {
                 <div className="text-sm text-muted-foreground">Vehicle</div>
                 <div>{selectedRequest.vehicleType}</div>
                 <div className="text-sm text-muted-foreground">Location</div>
-                <div>{selectedRequest.location}</div>
+                <div>{typeof selectedRequest.location === 'string' ? selectedRequest.location : selectedRequest.location?.address || 'Location'}</div>
                 {selectedRequest.description && (
                   <div>
                     <div className="text-sm text-muted-foreground">Description</div>

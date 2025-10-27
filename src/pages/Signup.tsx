@@ -11,7 +11,7 @@ import { auth, db } from "../firebase";
 import { createUserWithEmailAndPassword } from "firebase/auth";
 import { doc, setDoc } from "firebase/firestore";
 
-type RoleType = 'user' | 'mechanic';
+type RoleType = 'user' | 'worker';
 
 const Signup = () => {
   const { role } = useParams<{ role?: RoleType }>();
@@ -32,7 +32,7 @@ const Signup = () => {
 
   // Update role when URL changes
   useEffect(() => {
-    if (role && (role === 'user' || role === 'mechanic')) {
+    if (role && (role === 'user' || role === 'worker')) {
       setFormData(prev => ({
         ...prev,
         role
@@ -88,7 +88,7 @@ const Signup = () => {
       });
 
       // Redirect based on role
-      const redirectPath = formData.role === 'mechanic' ? '/worker' : '/dashboard';
+      const redirectPath = formData.role === 'worker' ? '/worker' : '/dashboard';
       navigate(redirectPath);
 
     } catch (error: any) {
@@ -123,13 +123,13 @@ const Signup = () => {
               </Button>
               <div className="flex-1 text-center">
                 <CardTitle className="text-2xl">
-                  {formData.role === 'mechanic' ? 'Become a Mechanic' : 'Create an Account'}
+                  {formData.role === 'worker' ? 'Become a Mechanic' : 'Create an Account'}
                 </CardTitle>
               </div>
               <div className="w-10"></div> {/* Spacer for alignment */}
             </div>
             <CardDescription className="text-center">
-              {formData.role === 'mechanic' 
+              {formData.role === 'worker' 
                 ? 'Join our network of trusted mechanics' 
                 : 'Create your account to get help on the road'}
             </CardDescription>
@@ -193,7 +193,7 @@ const Signup = () => {
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="user">User (Need Help)</SelectItem>
-                      <SelectItem value="mechanic">Mechanic (Provide Help)</SelectItem>
+                      <SelectItem value="worker">Mechanic (Provide Help)</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -272,8 +272,8 @@ const Signup = () => {
               <Button type="submit" className="w-full mt-2" disabled={isLoading}>
                 {isLoading 
                   ? "Creating account..." 
-                  : formData.role === 'mechanic' 
-                    ? 'Join as Mechanic' 
+                  : formData.role === 'worker' 
+                    ? 'Join as Worker' 
                     : 'Create Account'}
               </Button>
               

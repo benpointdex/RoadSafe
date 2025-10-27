@@ -21,28 +21,29 @@ export interface ServiceRequestData {
   serviceType: string;
   vehicleType: string;
   description: string;
-  urgency: 'low' | 'normal' | 'high';
+  urgency: 'low' | 'medium' | 'high' | 'emergency';
   photo?: File | null;
 }
 
 interface ServiceRequestFormProps {
   selectedLocation?: { lat: number; lng: number; address?: string } | null;
   onSuccess: (request: Omit<ServiceRequestData, 'photo'>) => void;
+  onCancel: () => void;
 }
 
-const ServiceRequestForm = ({ selectedLocation, onSuccess }: ServiceRequestFormProps) => {
+const ServiceRequestForm = ({ selectedLocation, onSuccess, onCancel }: ServiceRequestFormProps) => {
   const [formData, setFormData] = useState<{
     vehicleType: string;
     serviceType: string;
     description: string;
-    urgency: string;
+    urgency: 'low' | 'medium' | 'high' | 'emergency';
     photo: File | null;
     useCurrentLocation: boolean;
   }>({
     vehicleType: "",
     serviceType: "",
     description: "",
-    urgency: "normal",
+    urgency: "medium",
     photo: null,
     useCurrentLocation: true
   });
@@ -82,7 +83,7 @@ const ServiceRequestForm = ({ selectedLocation, onSuccess }: ServiceRequestFormP
         serviceType: formData.serviceType,
         vehicleType: formData.vehicleType,
         description: formData.description,
-        urgency: formData.urgency as 'low' | 'normal' | 'high',
+        urgency: formData.urgency,
         photo: formData.photo
       };
 
@@ -213,13 +214,13 @@ const ServiceRequestForm = ({ selectedLocation, onSuccess }: ServiceRequestFormP
       {/* Urgency */}
       <div className="space-y-3">
         <Label className="text-base font-medium">Urgency Level</Label>
-        <Select value={formData.urgency} onValueChange={(value) => setFormData({ ...formData, urgency: value })}>
+        <Select value={formData.urgency} onValueChange={(value) => setFormData({ ...formData, urgency: value as 'low' | 'medium' | 'high' | 'emergency' })}>
           <SelectTrigger>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="low">Low - Can wait up to 2 hours</SelectItem>
-            <SelectItem value="normal">Normal - Within 1 hour</SelectItem>
+            <SelectItem value="medium">Medium - Within 1 hour</SelectItem>
             <SelectItem value="high">High - Need help soon (30 min)</SelectItem>
             <SelectItem value="emergency">Emergency - Immediate assistance</SelectItem>
           </SelectContent>

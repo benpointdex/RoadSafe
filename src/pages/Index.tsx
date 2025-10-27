@@ -125,7 +125,7 @@ function Index() {
                     asChild
                     className="border-border bg-transparent text-foreground hover:bg-muted"
                   >
-                    <Link to="/signup/mechanic">Join as Mechanic</Link>
+                    <Link to="/signup/worker">Join as Mechanic</Link>
                   </Button>
                 </div>
 
