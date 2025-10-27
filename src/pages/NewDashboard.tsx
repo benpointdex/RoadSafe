@@ -58,9 +58,13 @@ const Dashboard = () => {
 
   // Set up real-time request updates
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUser?.uid) {
+      console.log("No current user, skipping listener setup");
+      return;
+    }
     
     console.log("Setting up real-time listener for user:", currentUser.uid);
+    setIsLoadingRequests(true);
     
     const q = query(
       collection(db, 'requests'),
@@ -72,37 +76,55 @@ const Dashboard = () => {
       q,
       (snapshot) => {
         try {
-          console.log("Received request update");
+          console.log("Received request update, docs:", snapshot.docs.length);
           const updatedRequests = snapshot.docs.map(doc => {
             const data = doc.data();
-            console.log("Request data:", data);
+            console.log(`[REALTIME] Request ${doc.id} - Status: ${data.status}, UpdatedAt:`, data.updatedAt);
             return {
               id: doc.id,
               ...data,
               // Ensure all required fields have defaults
               status: data.status || 'pending',
               location: data.location || { lat: 0, lng: 0, address: 'Unknown location' },
-              createdAt: data.createdAt?.toDate ? data.createdAt.toDate() : new Date(),
-              updatedAt: data.updatedAt?.toDate ? data.updatedAt.toDate() : new Date(),
+              createdAt: data.createdAt?.toDate ? data.createdAt.toDate() : (data.createdAt || new Date()),
+              updatedAt: data.updatedAt?.toDate ? data.updatedAt.toDate() : (data.updatedAt || new Date()),
             } as Request;
           });
           
-          console.log("Updated requests:", updatedRequests);
+          console.log("Updated requests count:", updatedRequests.length);
+          
+          // Check for status changes to completed
+          updatedRequests.forEach(updatedReq => {
+            const oldReq = requests.find(r => r.id === updatedReq.id);
+            if (oldReq && oldReq.status !== 'completed' && updatedReq.status === 'completed') {
+              console.log('Request marked as completed:', updatedReq.id);
+              toast({
+                title: "Job Completed!",
+                description: `Your ${updatedReq.serviceType} request has been completed. Check the history tab for details.`,
+                duration: 5000,
+              });
+            }
+          });
+          
           setRequests(updatedRequests);
+          setIsLoadingRequests(false);
           
           // Update selected request if it exists in the new data
-          if (selectedRequest) {
+          if (selectedRequest?.id) {
             const updatedRequest = updatedRequests.find(r => r.id === selectedRequest.id);
             if (updatedRequest) {
+              console.log(`Updating selected request ${selectedRequest.id} status from ${selectedRequest.status} to ${updatedRequest.status}`);
               setSelectedRequest(updatedRequest);
             }
           }
         } catch (error) {
           console.error("Error processing request data:", error);
+          setIsLoadingRequests(false);
         }
       },
       (error) => {
         console.error("Error listening to requests:", error);
+        setIsLoadingRequests(false);
         toast({
           title: "Connection Error",
           description: "There was an issue updating your requests. Some updates may not be reflected in real-time.",
@@ -111,46 +133,11 @@ const Dashboard = () => {
       }
     );
     
-    // Initial fetch of existing requests
-    const fetchInitialRequests = async () => {
-      try {
-        setIsLoadingRequests(true);
-        const q = query(
-          collection(db, 'requests'),
-          where('userId', '==', currentUser.uid),
-          orderBy('createdAt', 'desc')
-        );
-        const querySnapshot = await getDocs(q);
-        const initialRequests = querySnapshot.docs.map(doc => ({
-          id: doc.id,
-          ...doc.data(),
-          status: doc.data().status || 'pending',
-          location: doc.data().location || { lat: 0, lng: 0, address: 'Unknown location' },
-          createdAt: doc.data().createdAt?.toDate ? doc.data().createdAt.toDate() : new Date(),
-          updatedAt: doc.data().updatedAt?.toDate ? doc.data().updatedAt.toDate() : new Date(),
-        } as Request));
-        
-        console.log("Initial requests:", initialRequests);
-        setRequests(initialRequests);
-      } catch (error) {
-        console.error("Error fetching initial requests:", error);
-        toast({
-          title: "Error",
-          description: "Failed to load your service requests.",
-          variant: "destructive",
-        });
-      } finally {
-        setIsLoadingRequests(false);
-      }
-    };
-    
-    fetchInitialRequests();
-    
     return () => {
       console.log("Cleaning up request listener");
       unsubscribe();
     };
-  }, [currentUser?.uid]);
+  }, [currentUser?.uid, selectedRequest?.id]);
 
   // Get user location
   const getLocation = useCallback(() => {
@@ -292,7 +279,6 @@ const Dashboard = () => {
 
   // Handle request success
   const handleRequestSuccess = () => {
-    fetchRequests();
     setIsRequestFormOpen(false);
   };
 
@@ -415,17 +401,47 @@ const Dashboard = () => {
         <div className="container mx-auto px-4 py-3 flex justify-between items-center">
           <h1 className="text-xl font-semibold">RoadGuard</h1>
           <div className="flex items-center space-x-2">
-            <Button 
-              variant="outline" 
-              size="sm" 
-              onClick={() => setRequestFilter(prev => 
-                prev === 'active' ? 'all' : prev === 'all' ? 'history' : 'active'
-              )}
-            >
-              {requestFilter === 'active' && 'Show All'}
-              {requestFilter === 'all' && 'Show History'}
-              {requestFilter === 'history' && 'Show Active'}
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button 
+                variant={requestFilter === 'active' ? 'default' : 'outline'}
+                size="sm" 
+                onClick={() => setRequestFilter('active')}
+                className="relative"
+              >
+                Active
+                {requests.filter(r => !['completed', 'cancelled'].includes(r.status)).length > 0 && (
+                  <span className="ml-2 inline-flex items-center justify-center px-2 py-0.5 text-xs font-bold leading-none text-white bg-blue-600 rounded-full">
+                    {requests.filter(r => !['completed', 'cancelled'].includes(r.status)).length}
+                  </span>
+                )}
+              </Button>
+              <Button 
+                variant={requestFilter === 'history' ? 'default' : 'outline'}
+                size="sm" 
+                onClick={() => setRequestFilter('history')}
+                className="relative"
+              >
+                History
+                {requests.filter(r => ['completed', 'cancelled'].includes(r.status)).length > 0 && (
+                  <span className="ml-2 inline-flex items-center justify-center px-2 py-0.5 text-xs font-bold leading-none text-white bg-green-600 rounded-full">
+                    {requests.filter(r => ['completed', 'cancelled'].includes(r.status)).length}
+                  </span>
+                )}
+              </Button>
+              <Button 
+                variant={requestFilter === 'all' ? 'default' : 'outline'}
+                size="sm" 
+                onClick={() => setRequestFilter('all')}
+                className="relative"
+              >
+                All
+                {requests.length > 0 && (
+                  <span className="ml-2 inline-flex items-center justify-center px-2 py-0.5 text-xs font-bold leading-none text-white bg-gray-600 rounded-full">
+                    {requests.length}
+                  </span>
+                )}
+              </Button>
+            </div>
             <Button 
               variant="default" 
               size="sm" 
@@ -473,27 +489,29 @@ const Dashboard = () => {
                       key={request.id || index}
                       className={`p-3 border rounded-lg cursor-pointer hover:bg-gray-50 transition-colors ${
                         selectedRequest?.id === request.id ? 'border-blue-500 bg-blue-50' : ''
+                      } ${
+                        request.status === 'completed' ? 'border-green-500 bg-green-50' : ''
                       }`}
                       onClick={() => handleRequestClick(request)}
                     >
                       <div className="flex justify-between items-start">
-                        <div>
-                          <h3 className="font-medium">
-                            {request.serviceType || 'Service Request'} 
-                            <span className="ml-2">
-                              {getStatusBadge(request.status || 'pending')}
-                            </span>
+                        <div className="flex-1">
+                          <h3 className="font-medium text-sm">
+                            {request.serviceType || 'Service Request'}
                           </h3>
-                          <p className="text-sm text-gray-600 mt-1">
+                          <div className="mt-1">
+                            {getStatusBadge(request.status || 'pending')}
+                          </div>
+                          <p className="text-xs text-gray-600 mt-1">
                             {request.location?.address || 'No address provided'}
                           </p>
                         </div>
-                        <span className="text-xs text-gray-500">
+                        <span className="text-xs text-gray-500 ml-2 flex-shrink-0">
                           {request.createdAt ? (
                             formatDistanceToNow(
                               request.createdAt instanceof Date 
                                 ? request.createdAt 
-                                : new Date(request.createdAt.seconds * 1000),
+                                : (request.createdAt.toDate ? request.createdAt.toDate() : new Date(request.createdAt.seconds * 1000)),
                               { addSuffix: true }
                             )
                           ) : 'Just now'}
@@ -624,20 +642,25 @@ const Dashboard = () => {
                       <MapPin className="h-4 w-4 text-muted-foreground" />
                       <span className="text-sm font-medium">Location</span>
                     </div>
-                    <p className="text-sm pl-6">
-                      {selectedRequest.location?.address || 'No address provided'}
-                    </p>
+                    <p className="text-sm pl-6">{selectedRequest.location?.address || 'No address provided'}</p>
                   </div>
-
+                  
                   <div className="space-y-2">
                     <div className="flex items-center space-x-2">
                       <Clock className="h-4 w-4 text-muted-foreground" />
                       <span className="text-sm font-medium">Requested</span>
                     </div>
                     <p className="text-sm pl-6">
-                      {selectedRequest.createdAt?.seconds 
-                        ? formatDistanceToNow(new Date(selectedRequest.createdAt.seconds * 1000), { addSuffix: true })
-                        : 'Just now'}
+                      {selectedRequest.createdAt ? (
+                        formatDistanceToNow(
+                          selectedRequest.createdAt instanceof Date
+                            ? selectedRequest.createdAt
+                            : (selectedRequest.createdAt.toDate 
+                                ? selectedRequest.createdAt.toDate() 
+                                : new Date(selectedRequest.createdAt.seconds * 1000)),
+                          { addSuffix: true }
+                        )
+                      ) : 'Just now'}
                     </p>
                   </div>
 
@@ -647,7 +670,7 @@ const Dashboard = () => {
                       <span className="text-sm font-medium">Status</span>
                     </div>
                     <div className="pl-6">
-                      {getStatusBadge(selectedRequest.status || 'pending')}
+                      {getStatusBadge(selectedRequest.status)}
                     </div>
                   </div>
 
@@ -662,7 +685,7 @@ const Dashboard = () => {
                     </div>
                   )}
 
-                  {selectedRequest.status === 'accepted' && selectedRequest.assignedTo && (
+                  {(selectedRequest.status === 'accepted' || selectedRequest.status === 'en_route' || selectedRequest.status === 'started') && selectedRequest.assignedTo && (
                     <div className="space-y-2">
                       <div className="flex items-center space-x-2">
                         <span className="text-sm font-medium">Assigned To</span>
@@ -670,27 +693,13 @@ const Dashboard = () => {
                       <div className="pl-6">
                         <div className="flex items-center space-x-2">
                           <Avatar className="h-8 w-8">
-                            {typeof selectedRequest.assignedTo === 'object' && (
-                              <>
-                                <AvatarImage src={selectedRequest.assignedTo.photoURL} />
-                                <AvatarFallback>
-                                  {selectedRequest.assignedTo.name?.[0]?.toUpperCase() || 'M'}
-                                </AvatarFallback>
-                              </>
-                            )}
-                            {typeof selectedRequest.assignedTo === 'string' && (
-                              <AvatarFallback>
-                                {selectedRequest.assignedTo[0]?.toUpperCase() || 'M'}
-                              </AvatarFallback>
-                            )}
+                            <AvatarFallback>
+                              M
+                            </AvatarFallback>
                           </Avatar>
                           <div>
-                            <p className="text-sm font-medium">
-                              {typeof selectedRequest.assignedTo === 'object' 
-                                ? selectedRequest.assignedTo.name 
-                                : selectedRequest.assignedTo}
-                            </p>
-                            <p className="text-xs text-muted-foreground">Mechanic</p>
+                            <p className="text-sm font-medium">Service Provider</p>
+                            <p className="text-xs text-muted-foreground">Mechanic ID: {selectedRequest.assignedTo.substring(0, 8)}...</p>
                           </div>
                         </div>
                       </div>
@@ -698,18 +707,18 @@ const Dashboard = () => {
                   )}
                 </div>
               </div>
-
+              
               {/* Chat Section */}
-              <div className="border-t pt-4">
-                <Chat
-                  requestId={selectedRequest.id || ''}
-                  userId={currentUser?.uid || ''}
-                  userRole={currentUser?.role || 'user'}
-                  mechanicId={typeof selectedRequest.assignedTo === 'object' 
-                    ? selectedRequest.assignedTo.id 
-                    : selectedRequest.assignedTo}
-                />
-              </div>
+              {selectedRequest.assignedTo && (
+                <div className="border-t pt-4">
+                  <h4 className="text-sm font-medium mb-3">Messages</h4>
+                  <Chat 
+                    requestId={selectedRequest.id} 
+                    currentUserId={currentUser?.uid || ''}
+                    otherUserName="Service Provider"
+                  />
+                </div>
+              )}
             </div>
           )}
         </SheetContent>
