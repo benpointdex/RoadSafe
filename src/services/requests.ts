@@ -23,12 +23,13 @@ export interface Request {
     lng: number;
     address?: string;
   };
-  status: 'pending' | 'accepted' | 'completed' | 'cancelled';
+  status: 'pending' | 'accepted' | 'en_route' | 'arrived' | 'started' | 'completed' | 'cancelled' | 'rejected';
   urgency: 'low' | 'medium' | 'high' | 'emergency';
   photoURL?: string;
   createdAt: any;
   updatedAt: any;
   assignedTo?: string;
+  assignedToName?: string;
 }
 
 /**
